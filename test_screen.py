@@ -49,6 +49,12 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(len(fake.tables),1)
         self.assertEqual(len(fake.tables[0]),2)
         self.assertTrue(any('홈택스 3건' in m and '발행 후 취소(상쇄) 2건' in m for t,m in fake.messages if t=='markdown'))
+    def test_purchase_offset_shows_supplier_name(self):
+        audit = [{'자료구분': '홈택스', '상호': '공급자', '상호.1': '우리회사', '공급가액': 1}]
+        view = ns['build_offset_view'](audit, '상호')
+        self.assertEqual(view.loc[0, '거래처'], '공급자')
+        view = ns['build_offset_view'](audit, '상호.1')
+        self.assertEqual(view.loc[0, '거래처'], '우리회사')
     def test_no_offset_table_when_none(self):
         r,_=run_case([row()],[row()])
         fake=self.render(r)

@@ -38,14 +38,14 @@ def drop_summary_rows(df, date_col, biz_col, words=('소계', '합계', '총계'
     return df.loc[~is_summary]
 
 
-def build_offset_view(audit_rows):
+def build_offset_view(audit_rows, ht_name_col='상호.1'):
     """상쇄된 +/- 짝을 화면에 보여줄 표로 정리한다 (헤더 이름 기준)."""
     picks = [
         ('자료', ['자료구분']),
         ('짝 번호', ['상쇄그룹']),
         ('원본 엑셀 행', ['원본엑셀행']),
         ('날짜', ['작성일자', '발생일자']),
-        ('거래처', ['상호.1', '거래처명', '상호']),
+        ('거래처', [ht_name_col, '거래처명']),
         ('공급가액', ['공급가액']),
         ('세액', ['세액']),
         ('종류', ['전자세금계산서종류']),
@@ -435,7 +435,7 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
         'prefix': prefix,
         'wrong_count': len(wrong_invoices),
         'offset_pair_count': ht_offset_count + erp_offset_count,
-        'offset_view': build_offset_view(ht_offsets + erp_offsets),
+        'offset_view': build_offset_view(ht_offsets + erp_offsets, ht_name_col),
         'counts': counts
     }
 
