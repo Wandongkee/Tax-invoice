@@ -38,6 +38,17 @@ def row(a=100, t=10, d='2026-09-01', b='123-45-67890'):
     return (a,t,d,b)
 
 class Tests(unittest.TestCase):
+    def test_summary_row_is_ignored(self):
+        r, sheets = run_case([row()], [row(), (100, 10, '소계', None), (100, 10, '합 계', '')])
+        self.assertEqual(r['counts']['전산 원본(행)'], 1)
+        self.assertEqual(r['counts']['전산 비교 제외'], 0)
+        self.assertEqual(r['counts']['정상 일치'], 1)
+        self.assertTrue(sheets['2_종이세금계산서_의심'].empty)
+    def test_summary_row_in_hometax_is_ignored(self):
+        r, _ = run_case([row(), (100, 10, '합계', None)], [row()])
+        self.assertEqual(r['counts']['홈택스 원본(행)'], 1)
+        self.assertEqual(r['counts']['홈택스 비교 제외'], 0)
+
     def test_user_sales_and_purchases(self):
         for sales in (True, False):
             for ht in ([row(),row(),row(-100,-10)], [row(-100,-10),row(),row()]):

@@ -1,12 +1,18 @@
 import unittest
 from test_offsets import ns, run_case, row
 
+class _ColumnConfig:
+    @staticmethod
+    def NumberColumn(**kwargs): return kwargs
+
 class FakeStreamlit:
+    column_config=_ColumnConfig()
     def __init__(self,result):
         self.session_state={'sales':result,'sales_files':('month-policy-v1',None,None)}
         self.messages=[]
         self.metrics=[]
         self.downloads=[]
+        self.tables=[]
     def __enter__(self): return self
     def __exit__(self,*args): pass
     def columns(self,n): return [self]*n
@@ -18,6 +24,8 @@ class FakeStreamlit:
     def warning(self,text): self.messages.append(('warning',text))
     def success(self,text): self.messages.append(('success',text))
     def download_button(self,*args,**kwargs): self.downloads.append(kwargs)
+    def markdown(self,text): self.messages.append(('markdown',text))
+    def dataframe(self,df,**kwargs): self.tables.append(df)
 
 class ScreenTests(unittest.TestCase):
     def render(self,result):
@@ -38,6 +46,13 @@ class ScreenTests(unittest.TestCase):
         self.assertIn(('정상 일치',1),fake.metrics)
         self.assertIn(('상쇄 처리(쌍)',1),fake.metrics)
         self.assertTrue(any(t=='success' for t,_ in fake.messages))
+        self.assertEqual(len(fake.tables),1)
+        self.assertEqual(len(fake.tables[0]),2)
+        self.assertTrue(any('홈택스 3건' in m and '발행 후 취소(상쇄) 2건' in m for t,m in fake.messages if t=='markdown'))
+    def test_no_offset_table_when_none(self):
+        r,_=run_case([row()],[row()])
+        fake=self.render(r)
+        self.assertEqual(fake.tables,[])
     def test_stale_result_disappears_on_removal(self):
         r,_=run_case([row()],[row()])
         fake=FakeStreamlit(r)
@@ -51,3 +66,6 @@ class ScreenTests(unittest.TestCase):
         fake=self.render(r)
         self.assertFalse(any(t=='success' for t,_ in fake.messages))
         self.assertTrue(any('비교할 자료가 없습니다' in msg for _,msg in fake.messages))
+
+if __name__ == '__main__':
+    unittest.main()
