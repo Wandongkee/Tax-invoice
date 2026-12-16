@@ -63,6 +63,152 @@ def build_offset_view(audit_rows, ht_name_col='상호.1'):
     return pd.DataFrame(view, columns=[label for label, _ in picks])
 
 
+def norm_header(x):
+    """헤더 비교용: 공백·줄바꿈 제거, 전각 괄호를 반각으로."""
+    return (str(x).replace('\n', '').replace(' ', '').replace('　', '')
+            .replace('（', '(').replace('）', ')').strip())
+
+
+def dedupe_headers(names):
+    """같은 이름 열이 여러 개면 pandas처럼 '상호', '상호.1' 로 구분한다."""
+    seen, out = {}, []
+    for name in names:
+        if name in seen:
+            seen[name] += 1
+            out.append(f"{name}.{seen[name]}")
+        else:
+            seen[name] = 0
+            out.append(name)
+    return out
+
+
+def read_invoice_table(file, required, file_label, scan=30):
+    """헤더 이름으로 제목 줄을 찾아 표를 읽는다.
+    required: {표준이름: [별칭, ...]}. 반환 표의 index는 원본 엑셀 행 번호."""
+    if hasattr(file, 'seek'):
+        file.seek(0)
+    try:
+        raw = pd.read_excel(file, header=None, dtype=object)
+    except Exception as exc:
+        raise ValueError(f"{file_label}을(를) 엑셀로 열 수 없어요. 홈택스·전산에서 내려받은 엑셀 파일이 맞는지 확인해 주세요. ({exc})")
+    if hasattr(file, 'seek'):
+        file.seek(0)
+
+    best_row, best_hits = None, -1
+    for i in range(min(scan, len(raw))):
+        cells = {norm_header(c) for c in raw.iloc[i].tolist() if pd.notna(c)}
+        hits = sum(any(norm_header(a) in cells for a in aliases) for aliases in required.values())
+        if hits > best_hits:
+            best_row, best_hits = i, hits
+    if best_row is None or best_hits <= 0:
+        raise ValueError(
+            f"{file_label}에서 제목 줄(열 이름 줄)을 찾지 못했어요. "
+            f"필요한 열: {', '.join(required)}"
+        )
+
+    headers = [norm_header(c) if pd.notna(c) and str(c).strip() else f"열{j + 1}"
+               for j, c in enumerate(raw.iloc[best_row].tolist())]
+    headers = dedupe_headers(headers)
+    df = raw.iloc[best_row + 1:].copy()
+    df.columns = headers
+    df.index = df.index + 1  # 원본 엑셀 행 번호
+
+    rename, missing = {}, []
+    for key, aliases in required.items():
+        hit = next((norm_header(a) for a in aliases if norm_header(a) in df.columns), None)
+        if hit is None:
+            missing.append(key)
+        elif hit != key:
+            rename[hit] = key
+    if missing:
+        shown = [h for h in headers if not h.startswith('열')]
+        raise ValueError(
+            f"{file_label}에 꼭 필요한 열이 없어요: {', '.join(missing)}. "
+            f"(파일에서 찾은 열: {', '.join(shown)})"
+        )
+    df = df.rename(columns=rename)
+
+    # 제목 줄이 한 번 더 반복된 줄, 완전히 빈 줄은 뺀다.
+    first = next(iter(required))
+    df = df.loc[df[first].map(lambda v: norm_header(v) if pd.notna(v) else '') != first]
+    df = df.dropna(how='all')
+    return df, raw, best_row
+
+
+def parse_amounts(df, col, file_label):
+    """금액 칸을 숫자로 바꾼다. 숫자가 아닌 글자가 있으면 행 번호와 함께 알려준다."""
+    text = df[col].map(lambda v: str(v).replace(',', '').strip() if pd.notna(v) else '')
+    numbers = pd.to_numeric(text.where(text.ne('')), errors='coerce')
+    bad = text.ne('') & numbers.isna()
+    if bad.any():
+        samples = ', '.join(f"{idx}행 '{df.at[idx, col]}'" for idx in bad[bad].index[:5])
+        raise ValueError(f"{file_label}의 '{col}' 칸에 숫자가 아닌 값이 있어요: {samples}")
+    return numbers.fillna(0).astype(float)
+
+
+def find_label_value(raw, label, upto_row):
+    """제목 줄 위쪽에서 '사업자등록번호' 같은 이름표 옆 칸의 값을 찾는다."""
+    target = norm_header(label)
+    for i in range(min(upto_row, len(raw))):
+        row = raw.iloc[i].tolist()
+        for j, cell in enumerate(row):
+            if pd.notna(cell) and norm_header(cell) == target:
+                for value in row[j + 1:]:
+                    if pd.notna(value) and str(value).strip():
+                        return str(value).strip()
+    return None
+
+
+def read_hometax(file, is_sales, file_label=None):
+    name = getattr(file, 'name', '')
+    file_label = file_label or (f"홈택스 파일({name})" if name else "홈택스 파일")
+    biz_col = '공급받는자사업자등록번호' if is_sales else '공급자사업자등록번호'
+    required = {
+        '작성일자': ['작성일자'],
+        '공급가액': ['공급가액'],
+        '세액': ['세액'],
+        biz_col: [biz_col],
+    }
+    df, raw, header_row = read_invoice_table(file, required, file_label)
+    df = drop_summary_rows(df, '작성일자', biz_col).copy()
+    df['공급가액'] = parse_amounts(df, '공급가액', file_label)
+    df['세액'] = parse_amounts(df, '세액', file_label)
+    info = {
+        'biz_no': find_label_value(raw, '사업자등록번호', header_row),
+        'name': find_label_value(raw, '상호', header_row),
+        'file_name': name,
+    }
+    return df, info
+
+
+def read_erp(file, file_label=None):
+    name = getattr(file, 'name', '')
+    file_label = file_label or (f"전산 파일({name})" if name else "전산 파일")
+    required = {
+        '발생일자': ['발생일자', '일자', '전표일자'],
+        '공급가액': ['공급가액'],
+        '세액': ['세액', '부가세'],
+        '사업자등록번호': ['사업자등록번호', '사업자번호', '거래처사업자번호', '거래처사업자등록번호'],
+    }
+    df, _, _ = read_invoice_table(file, required, file_label)
+    df = drop_summary_rows(df, '발생일자', '사업자등록번호').copy()
+    df['공급가액'] = parse_amounts(df, '공급가액', file_label)
+    df['세액'] = parse_amounts(df, '세액', file_label)
+    return df
+
+
+def filter_tax_types(df):
+    """세무구분 중 '세금계산서'가 들어간 것만 비교한다.
+    (예: 과세(세금계산서), 불공(세금계산서), 기타(세금계산서), 과세(매출세금계산서))
+    빈 칸은 판단할 수 없어 비교에 남긴다."""
+    if '세무구분' not in df.columns:
+        return df, {}
+    kind = df['세무구분'].map(lambda v: norm_header(v) if pd.notna(v) else '')
+    keep = kind.eq('') | kind.str.contains('세금계산서', regex=False)
+    excluded = df.loc[~keep, '세무구분'].astype(str).value_counts().to_dict()
+    return df.loc[keep].copy(), {k: int(v) for k, v in excluded.items()}
+
+
 def to_excel_workbook(sheets):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
@@ -71,47 +217,80 @@ def to_excel_workbook(sheets):
     return output.getvalue()
 
 
-def check_business_number_mismatch(hometax_file, erp_file):
-    """홈택스 파일 상단의 사업자등록번호와 전산 파일의 사업장등록번호가
-    일치하는지 확인해서, 사업장이 잘못 짝지어진 파일 쌍을 사전에 잡아낸다.
-    확인이 불가능한 경우(양식이 다르거나 컬럼이 없는 경우)는 None을 반환해
-    기존 처리 흐름을 막지 않는다."""
-    try:
-        hometax_file.seek(0)
-        df_head = pd.read_excel(hometax_file, header=None, nrows=1)
-        hometax_file.seek(0)
-        if df_head.shape[1] < 2:
-            return None
-        ht_biz_no_raw = df_head.iat[0, 1]
-        ht_biz_no = clean_biz_no(ht_biz_no_raw)
-    except Exception:
-        return None
-
-    try:
-        erp_file.seek(0)
-        df_erp_head = pd.read_excel(erp_file, skiprows=1, usecols=['사업장등록번호'])
-        erp_file.seek(0)
-        erp_biz_nos_raw = df_erp_head['사업장등록번호'].dropna().unique().tolist()
-        erp_biz_nos_clean = {clean_biz_no(v) for v in erp_biz_nos_raw}
-        erp_biz_nos_clean.discard("")
-    except Exception:
-        return None
-
-    if not ht_biz_no or not erp_biz_nos_clean:
-        return None
-
-    if ht_biz_no not in erp_biz_nos_clean:
-        return {
-            'hometax_biz_no': ht_biz_no_raw,
-            'erp_biz_nos': erp_biz_nos_raw
-        }
-    return None
-
-
 # -------------------------------------------------------------------
 # 2. 핵심 대조 로직
 # -------------------------------------------------------------------
 def process_tax_invoices(hometax_file, erp_file, is_sales=True):
+    """홈택스 1개 + 전산 1개를 그대로 비교한다 (사업장 분리 없음)."""
+    df_ht, _ = read_hometax(hometax_file, is_sales)
+    df_erp, excluded_types = filter_tax_types(read_erp(erp_file))
+    result = compare_invoices(df_ht, df_erp, is_sales)
+    result['excluded_types'] = excluded_types
+    return result
+
+
+def process_by_site(hometax_files, erp_file, is_sales=True):
+    """홈택스 파일(사업장별 여러 개) + 전산 파일 1개(여러 사업장 섞임 가능).
+    홈택스 파일 맨 위의 사업자등록번호로 전산 자료를 사업장별로 나눠 비교한다."""
+    if not isinstance(hometax_files, (list, tuple)):
+        hometax_files = [hometax_files]
+    df_erp_all = read_erp(erp_file)
+    df_erp_all, excluded_types = filter_tax_types(df_erp_all)
+    has_site_col = '사업장등록번호' in df_erp_all.columns
+    erp_site_biz = (df_erp_all['사업장등록번호'].apply(clean_biz_no)
+                    if has_site_col else None)
+
+    sites, notices, used = [], [], {}
+    for file in hometax_files:
+        df_ht, info = read_hometax(file, is_sales)
+        biz = clean_biz_no(info['biz_no']) if info['biz_no'] else ''
+        label_file = info['file_name'] or '홈택스 파일'
+        if biz and biz in used:
+            raise ValueError(
+                f"같은 사업장({info['biz_no']}) 홈택스 파일이 두 번 올라왔어요: "
+                f"{used[biz]}, {label_file}. 하나만 남겨 주세요."
+            )
+        if has_site_col and biz:
+            part = df_erp_all.loc[erp_site_biz.eq(biz)].copy()
+            used[biz] = label_file
+            if part.empty:
+                notices.append(('warning',
+                    f"⚠️ 홈택스 파일 '{label_file}'의 사업장({info['biz_no']}) 자료가 전산 파일에 한 건도 없어요. "
+                    "전산에서 이 사업장을 선택해서 내려받았는지 확인해 주세요."))
+        elif len(hometax_files) == 1:
+            part = df_erp_all.copy()
+            if has_site_col and not biz:
+                notices.append(('info',
+                    f"홈택스 파일 맨 위에서 사업자등록번호를 찾지 못해 전산 자료 전체와 비교했어요."))
+        else:
+            reason = ("전산 파일에 '사업장등록번호' 열이 없어" if not has_site_col
+                      else f"홈택스 파일 '{label_file}' 맨 위에서 사업자등록번호를 찾지 못해")
+            raise ValueError(f"{reason} 사업장별로 나눌 수 없어요. 홈택스 파일을 하나씩 올려 주세요.")
+
+        site_name = None
+        if '사업장' in part.columns and part['사업장'].notna().any():
+            site_name = str(part['사업장'].dropna().iloc[0]).strip()
+        label = site_name or info['name'] or info['biz_no'] or label_file
+        result = compare_invoices(df_ht, part, is_sales)
+        result.update({'site_label': label, 'site_biz_no': info['biz_no'], 'hometax_file': label_file})
+        sites.append(result)
+
+    if has_site_col and used:
+        leftover = df_erp_all.loc[~erp_site_biz.isin(set(used)) & erp_site_biz.ne('')]
+        if len(leftover):
+            by_site = (leftover['사업장'] if '사업장' in leftover.columns
+                       else leftover['사업장등록번호']).astype(str).value_counts()
+            detail = ', '.join(f"{k} {v}건" for k, v in by_site.items())
+            notices.append(('warning',
+                f"⚠️ 전산 파일에는 있지만 홈택스 파일을 올리지 않은 사업장이 있어 비교하지 않았어요: {detail}"))
+
+    return {'sites': sites, 'notices': notices, 'excluded_types': excluded_types}
+
+
+def compare_invoices(df_ht, df_erp, is_sales=True):
+    """이미 읽어 둔 홈택스·전산 표를 대조한다. index는 원본 엑셀 행 번호."""
+    df_ht = df_ht.copy()
+    df_erp = df_erp.copy()
     if is_sales:
         ht_biz_col = '공급받는자사업자등록번호'
         ht_name_col = '상호.1'
@@ -120,12 +299,6 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
         ht_biz_col = '공급자사업자등록번호'
         ht_name_col = '상호'
         prefix = "매입_"
-
-    df_ht = pd.read_excel(hometax_file, skiprows=5)
-    df_erp = pd.read_excel(erp_file, skiprows=1)
-    df_ht = drop_summary_rows(df_ht, '작성일자', ht_biz_col)
-    df_erp = drop_summary_rows(df_erp, '발생일자', '사업자등록번호').copy()
-    df_ht = df_ht.copy()
 
     if ht_name_col not in df_ht.columns:
         ht_name_col = '상호'
@@ -204,7 +377,7 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
                     audit.update({
                         '자료구분': source_name,
                         '상쇄그룹': pair_id,
-                        '원본엑셀행': int(pair_idx) + (7 if source_name == '홈택스' else 3),
+                        '원본엑셀행': int(pair_idx),
                         '처리내용': '대조상 상쇄: 원본 보존, 오류·누락·중복 의심에서 제외'
                     })
                     audit_rows.append(audit)
@@ -248,8 +421,8 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
             '대조연월': key[1],
             '사업자번호': ht_row[ht_biz_col],
             '상호': ht_row[ht_name_col],
-            '홈택스_원본엑셀행': int(ht_idx) + 7,
-            '전산_원본엑셀행': int(erp_idx) + 3,
+            '홈택스_원본엑셀행': int(ht_idx),
+            '전산_원본엑셀행': int(erp_idx),
             '홈택스_작성일자': ht_row['작성일자'],
             '전산_발생일자': erp_row['발생일자'],
             '홈택스_공급가액': ht_row['공급가액'],
@@ -298,8 +471,8 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
                 erp_row = valid_erp.loc[erp_idx]
                 review_rows.append({
                     '사유': '후보가 여러 건이므로 자동 연결하지 않음',
-                    '홈택스_원본엑셀행': int(ht_idx) + 7,
-                    '전산_원본엑셀행': int(erp_idx) + 3,
+                    '홈택스_원본엑셀행': int(ht_idx),
+                    '전산_원본엑셀행': int(erp_idx),
                     '사업자번호': ht_row[ht_biz_col],
                     '상호': ht_row[ht_name_col],
                     '홈택스_작성일자': ht_row['작성일자'],
@@ -446,6 +619,8 @@ def sync_uploaded_files(state, session_key, hometax_file, erp_file):
     def fingerprint(upload):
         if upload is None:
             return None
+        if isinstance(upload, (list, tuple)):
+            return tuple(fingerprint(u) for u in upload) or None
         return (upload.name, hashlib.sha256(upload.getvalue()).hexdigest())
     identity = ('month-policy-v1', fingerprint(hometax_file), fingerprint(erp_file))
     identity_key = f"{session_key}_files"
@@ -454,95 +629,131 @@ def sync_uploaded_files(state, session_key, hometax_file, erp_file):
         state[identity_key] = identity
 
 
+def render_result(res, key_suffix):
+    """사업장 하나의 대조 결과를 화면에 그린다."""
+    label = res.get('site_label') or ''
+    safe_label = ''.join(ch for ch in label if ch not in '\\/:*?"<>|').replace(' ', '')
+    safe_label = f"{safe_label}_" if safe_label else ''
+    counts = res['counts']
+    labels = list(counts)[:8]
+    for offset in (0, 4):
+        columns = st.columns(4)
+        for column, label in zip(columns, labels[offset:offset + 4]):
+            column.metric(label, counts[label])
+    st.caption(
+        f"정상 {counts['정상 일치']}건 — 완전 일치 {counts['정상 완전 일치']}건 / "
+        f"월 기준 일치 {counts['정상 월 기준 일치']}건. "
+        "회사 내부 대조 기준으로 같은 연월의 날짜 차이를 허용합니다. 원본 날짜는 보존됩니다."
+    )
+    st.caption(
+        "정상·오류는 연결된 건수, 상쇄는 2행을 1쌍으로 계산합니다. "
+        "확인 필요는 자료별 행 수이므로 홈택스·전산 건수를 합쳐 사건 수로 보지 마세요. "
+        "같은 사업자번호·연월·금액·세액이라도 별도 거래일 수 있어 초과 건은 중복 의심으로 표시합니다."
+    )
+    ht_total = counts['홈택스 원본(행)']
+    ht_parts = [
+        ('정상 일치', counts['정상 일치']),
+        ('발행 후 취소(상쇄)', counts['홈택스 상쇄(행)']),
+        ('전산 누락', counts['전산 누락']),
+        ('월·금액 확인', counts['월·금액 확인']),
+        ('확인 필요', counts['홈택스 확인 필요']),
+        ('비교 제외', counts['홈택스 비교 제외']),
+    ]
+    breakdown = ' + '.join(f"{name} {n}건" for name, n in ht_parts if n)
+    st.markdown(
+        f"**홈택스 {ht_total}건** = {breakdown or '0건'}  \n"
+        f"**전산 {counts['전산 원본(행)']}건**"
+    )
+
+    offset_view = res.get('offset_view')
+    if offset_view is not None and len(offset_view):
+        st.markdown(
+            f"**🔄 발행 후 취소된 건 (+/− 짝이 서로 상쇄, {res['offset_pair_count']}쌍)** — "
+            "같은 거래처·같은 날짜에 금액이 정반대인 짝입니다. 합계가 0이라 전산에 없어도 정상으로 봅니다."
+        )
+        money = st.column_config.NumberColumn(format='localized')
+        st.dataframe(offset_view, hide_index=True, width='stretch',
+                     column_config={'공급가액': money, '세액': money})
+
+    attention_labels = ['전산 누락', '월·금액 확인', '홈택스 확인 필요',
+                        '전산 확인 필요', '전산 중복 의심', '종이계산서 의심',
+                        '홈택스 비교 제외', '전산 비교 제외']
+    if any(counts[label] for label in attention_labels):
+        st.warning("확인이 필요한 자료가 있습니다. 결과 엑셀의 분류와 후보 내역을 확인해주세요.")
+    elif counts['홈택스 원본(행)'] == 0 and counts['전산 원본(행)'] == 0:
+        st.info("비교할 자료가 없습니다.")
+    else:
+        st.success("대조가 완료되었습니다. 정상 일치 또는 상쇄 처리되었으며 추가 확인 항목은 없습니다.")
+    if counts['홈택스 비교 제외'] or counts['전산 비교 제외']:
+        st.info(f"사업자번호가 없어 비교 제외: 홈택스 {counts['홈택스 비교 제외']}행 / 전산 {counts['전산 비교 제외']}행")
+
+    st.download_button(
+        "📥 통합 대조결과 다운로드",
+        data=res['combined_result'],
+        file_name=f"{res['prefix']}{safe_label}세금계산서_통합대조결과.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f'dl_{key_suffix}_combined'
+    )
+
+
+
+
+def render_bundle(bundle, uploader_suffix):
+    """여러 사업장 결과와 안내 문구를 그린다."""
+    if 'sites' not in bundle:  # 예전 형식(결과 하나)
+        render_result(bundle, uploader_suffix)
+        return
+    for level, text in bundle.get('notices', []):
+        (st.warning if level == 'warning' else st.info)(text)
+    excluded = bundle.get('excluded_types') or {}
+    if excluded:
+        detail = ', '.join(f"{k} {v}건" for k, v in excluded.items())
+        st.info(f"세금계산서가 아닌 세무구분은 비교에서 뺐어요: {detail}")
+    sites = bundle['sites']
+    if len(sites) == 1:
+        if sites[0].get('site_label'):
+            st.markdown(f"#### 🏢 {sites[0]['site_label']}")
+        render_result(sites[0], f"{uploader_suffix}_0")
+        return
+    tabs = st.tabs([f"🏢 {s.get('site_label') or f'사업장 {i + 1}'}" for i, s in enumerate(sites)])
+    for i, (tab, res) in enumerate(zip(tabs, sites)):
+        with tab:
+            render_result(res, f"{uploader_suffix}_{i}")
+
+
 def render_invoice_section(title, hometax_label, erp_label, button_label, session_key, is_sales, uploader_suffix):
     st.subheader(title)
     col1, col2 = st.columns(2)
     with col1:
-        hometax_file = st.file_uploader(hometax_label, type=['xls', 'xlsx'], key=f'ht_{uploader_suffix}')
+        hometax_files = st.file_uploader(
+            hometax_label, type=['xls', 'xlsx'], key=f'ht_{uploader_suffix}',
+            accept_multiple_files=True,
+            help="사업장별 홈택스 파일을 여러 개 한꺼번에 올릴 수 있어요 (예: 서울, 여주)."
+        )
     with col2:
-        erp_file = st.file_uploader(erp_label, type=['xls', 'xlsx'], key=f'erp_{uploader_suffix}')
+        erp_file = st.file_uploader(
+            erp_label, type=['xls', 'xlsx'], key=f'erp_{uploader_suffix}',
+            help="여러 사업장·세무구분이 섞인 전산 파일 하나를 올리면 사업장별로 알아서 나눠요."
+        )
+    hometax_files = list(hometax_files or [])
 
-    sync_uploaded_files(st.session_state, session_key, hometax_file, erp_file)
+    sync_uploaded_files(st.session_state, session_key, hometax_files, erp_file)
 
-    if hometax_file and erp_file:
-        mismatch = check_business_number_mismatch(hometax_file, erp_file)
-        if mismatch:
-            erp_list = ', '.join(str(v) for v in mismatch['erp_biz_nos'])
-            st.error(
-                f"⚠️ 사업자번호 불일치 의심: 업로드하신 홈택스 파일은 "
-                f"**{mismatch['hometax_biz_no']}** 사업자 목록인데, "
-                f"전산 파일의 사업장등록번호({erp_list})와 일치하지 않습니다. "
-                f"서로 다른 사업장(서울/여주) 파일이 잘못 짝지어진 건 아닌지 확인해주세요."
-            )
-
+    if hometax_files and erp_file:
         if st.button(button_label, key=f'btn_{uploader_suffix}'):
             st.session_state[session_key] = None
             with st.spinner("분석 중입니다..."):
-                st.session_state[session_key] = process_tax_invoices(hometax_file, erp_file, is_sales=is_sales)
-            st.success(f"✨ {title.replace(' 업로드', '')} 분석이 완료되었습니다!")
+                try:
+                    st.session_state[session_key] = process_by_site(hometax_files, erp_file, is_sales=is_sales)
+                except ValueError as exc:
+                    st.error(f"❗ {exc}")
+                except Exception as exc:
+                    st.error(f"❗ 예상하지 못한 문제로 대조하지 못했어요. 파일이 맞는지 확인해 주세요. (자세한 내용: {exc})")
+            if st.session_state[session_key] is not None:
+                st.success(f"✨ {title.replace(' 업로드', '')} 분석이 완료되었습니다!")
 
     if st.session_state[session_key] is not None:
-        res = st.session_state[session_key]
-        counts = res['counts']
-        labels = list(counts)[:8]
-        for offset in (0, 4):
-            columns = st.columns(4)
-            for column, label in zip(columns, labels[offset:offset + 4]):
-                column.metric(label, counts[label])
-        st.caption(
-            f"정상 {counts['정상 일치']}건 — 완전 일치 {counts['정상 완전 일치']}건 / "
-            f"월 기준 일치 {counts['정상 월 기준 일치']}건. "
-            "회사 내부 대조 기준으로 같은 연월의 날짜 차이를 허용합니다. 원본 날짜는 보존됩니다."
-        )
-        st.caption(
-            "정상·오류는 연결된 건수, 상쇄는 2행을 1쌍으로 계산합니다. "
-            "확인 필요는 자료별 행 수이므로 홈택스·전산 건수를 합쳐 사건 수로 보지 마세요. "
-            "같은 사업자번호·연월·금액·세액이라도 별도 거래일 수 있어 초과 건은 중복 의심으로 표시합니다."
-        )
-        ht_total = counts['홈택스 원본(행)']
-        ht_parts = [
-            ('정상 일치', counts['정상 일치']),
-            ('발행 후 취소(상쇄)', counts['홈택스 상쇄(행)']),
-            ('전산 누락', counts['전산 누락']),
-            ('월·금액 확인', counts['월·금액 확인']),
-            ('확인 필요', counts['홈택스 확인 필요']),
-            ('비교 제외', counts['홈택스 비교 제외']),
-        ]
-        breakdown = ' + '.join(f"{name} {n}건" for name, n in ht_parts if n)
-        st.markdown(
-            f"**홈택스 {ht_total}건** = {breakdown or '0건'}  \n"
-            f"**전산 {counts['전산 원본(행)']}건**"
-        )
-
-        offset_view = res.get('offset_view')
-        if offset_view is not None and len(offset_view):
-            st.markdown(
-                f"**🔄 발행 후 취소된 건 (+/− 짝이 서로 상쇄, {res['offset_pair_count']}쌍)** — "
-                "같은 거래처·같은 날짜에 금액이 정반대인 짝입니다. 합계가 0이라 전산에 없어도 정상으로 봅니다."
-            )
-            money = st.column_config.NumberColumn(format='localized')
-            st.dataframe(offset_view, hide_index=True, width='stretch',
-                         column_config={'공급가액': money, '세액': money})
-
-        attention_labels = ['전산 누락', '월·금액 확인', '홈택스 확인 필요',
-                            '전산 확인 필요', '전산 중복 의심', '종이계산서 의심',
-                            '홈택스 비교 제외', '전산 비교 제외']
-        if any(counts[label] for label in attention_labels):
-            st.warning("확인이 필요한 자료가 있습니다. 결과 엑셀의 분류와 후보 내역을 확인해주세요.")
-        elif counts['홈택스 원본(행)'] == 0 and counts['전산 원본(행)'] == 0:
-            st.info("비교할 자료가 없습니다.")
-        else:
-            st.success("대조가 완료되었습니다. 정상 일치 또는 상쇄 처리되었으며 추가 확인 항목은 없습니다.")
-        if counts['홈택스 비교 제외'] or counts['전산 비교 제외']:
-            st.info(f"사업자번호가 없어 비교 제외: 홈택스 {counts['홈택스 비교 제외']}행 / 전산 {counts['전산 비교 제외']}행")
-
-        st.download_button(
-            "📥 통합 대조결과 다운로드",
-            data=res['combined_result'],
-            file_name=f"{res['prefix']}세금계산서_통합대조결과.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f'dl_{uploader_suffix}_combined'
-        )
+        render_bundle(st.session_state[session_key], uploader_suffix)
 
 
 # -------------------------------------------------------------------
@@ -559,8 +770,8 @@ if 'purc_results' not in st.session_state:
 
 render_invoice_section(
     title="매출 데이터 업로드",
-    hometax_label="홈택스 엑셀 업로드 (매출)",
-    erp_label="전산 엑셀 업로드 (매출)",
+    hometax_label="홈택스 엑셀 업로드 (매출, 사업장별 여러 개 가능)",
+    erp_label="전산 엑셀 업로드 (매출, 전체 사업장 1개)",
     button_label="매출 데이터 대조 시작",
     session_key='sales_results',
     is_sales=True,
@@ -571,8 +782,8 @@ st.divider()
 
 render_invoice_section(
     title="매입 데이터 업로드",
-    hometax_label="홈택스 엑셀 업로드 (매입)",
-    erp_label="전산 엑셀 업로드 (매입)",
+    hometax_label="홈택스 엑셀 업로드 (매입, 사업장별 여러 개 가능)",
+    erp_label="전산 엑셀 업로드 (매입, 전체 사업장 1개)",
     button_label="매입 데이터 대조 시작",
     session_key='purc_results',
     is_sales=False,
