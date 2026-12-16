@@ -26,6 +26,43 @@ def clean_biz_no(x):
     return str(x).replace("-", "").strip() if pd.notna(x) else ""
 
 
+def drop_summary_rows(df, date_col, biz_col, words=('소계', '합계', '총계', '누계')):
+    """엑셀 맨 아래 '소계'·'합계' 같은 요약 줄을 거래에서 뺀다.
+    날짜 칸에 요약 글자가 있고 사업자번호가 비어 있는 줄만 대상으로 한다.
+    원본 행 번호(index)는 그대로 둔다."""
+    if date_col not in df.columns or biz_col not in df.columns:
+        return df
+    date_text = df[date_col].astype('string').fillna('').str.replace(' ', '', regex=False)
+    biz_empty = df[biz_col].isna() | df[biz_col].astype('string').str.strip().eq('')
+    is_summary = date_text.str.startswith(words) & biz_empty
+    return df.loc[~is_summary]
+
+
+def build_offset_view(audit_rows, ht_name_col='상호.1'):
+    """상쇄된 +/- 짝을 화면에 보여줄 표로 정리한다 (헤더 이름 기준)."""
+    picks = [
+        ('자료', ['자료구분']),
+        ('짝 번호', ['상쇄그룹']),
+        ('원본 엑셀 행', ['원본엑셀행']),
+        ('날짜', ['작성일자', '발생일자']),
+        ('거래처', [ht_name_col, '거래처명']),
+        ('공급가액', ['공급가액']),
+        ('세액', ['세액']),
+        ('종류', ['전자세금계산서종류']),
+        ('승인번호/전표번호', ['승인번호', '전표번호']),
+        ('품목/적요', ['품목명', '적요']),
+    ]
+    view = []
+    for audit in audit_rows:
+        line = {}
+        for label, candidates in picks:
+            value = next((audit[c] for c in candidates
+                          if c in audit and pd.notna(audit[c]) and str(audit[c]).strip() != ''), '')
+            line[label] = value
+        view.append(line)
+    return pd.DataFrame(view, columns=[label for label, _ in picks])
+
+
 def to_excel_workbook(sheets):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
@@ -86,6 +123,9 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
 
     df_ht = pd.read_excel(hometax_file, skiprows=5)
     df_erp = pd.read_excel(erp_file, skiprows=1)
+    df_ht = drop_summary_rows(df_ht, '작성일자', ht_biz_col)
+    df_erp = drop_summary_rows(df_erp, '발생일자', '사업자등록번호').copy()
+    df_ht = df_ht.copy()
 
     if ht_name_col not in df_ht.columns:
         ht_name_col = '상호'
@@ -395,6 +435,7 @@ def process_tax_invoices(hometax_file, erp_file, is_sales=True):
         'prefix': prefix,
         'wrong_count': len(wrong_invoices),
         'offset_pair_count': ht_offset_count + erp_offset_count,
+        'offset_view': build_offset_view(ht_offsets + erp_offsets, ht_name_col),
         'counts': counts
     }
 
@@ -458,6 +499,31 @@ def render_invoice_section(title, hometax_label, erp_label, button_label, sessio
             "확인 필요는 자료별 행 수이므로 홈택스·전산 건수를 합쳐 사건 수로 보지 마세요. "
             "같은 사업자번호·연월·금액·세액이라도 별도 거래일 수 있어 초과 건은 중복 의심으로 표시합니다."
         )
+        ht_total = counts['홈택스 원본(행)']
+        ht_parts = [
+            ('정상 일치', counts['정상 일치']),
+            ('발행 후 취소(상쇄)', counts['홈택스 상쇄(행)']),
+            ('전산 누락', counts['전산 누락']),
+            ('월·금액 확인', counts['월·금액 확인']),
+            ('확인 필요', counts['홈택스 확인 필요']),
+            ('비교 제외', counts['홈택스 비교 제외']),
+        ]
+        breakdown = ' + '.join(f"{name} {n}건" for name, n in ht_parts if n)
+        st.markdown(
+            f"**홈택스 {ht_total}건** = {breakdown or '0건'}  \n"
+            f"**전산 {counts['전산 원본(행)']}건**"
+        )
+
+        offset_view = res.get('offset_view')
+        if offset_view is not None and len(offset_view):
+            st.markdown(
+                f"**🔄 발행 후 취소된 건 (+/− 짝이 서로 상쇄, {res['offset_pair_count']}쌍)** — "
+                "같은 거래처·같은 날짜에 금액이 정반대인 짝입니다. 합계가 0이라 전산에 없어도 정상으로 봅니다."
+            )
+            money = st.column_config.NumberColumn(format='localized')
+            st.dataframe(offset_view, hide_index=True, width='stretch',
+                         column_config={'공급가액': money, '세액': money})
+
         attention_labels = ['전산 누락', '월·금액 확인', '홈택스 확인 필요',
                             '전산 확인 필요', '전산 중복 의심', '종이계산서 의심',
                             '홈택스 비교 제외', '전산 비교 제외']
