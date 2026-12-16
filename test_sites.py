@@ -102,7 +102,24 @@ class SiteSplitTests(unittest.TestCase):
         self.assertEqual(out['sites'][0]['counts']['정상 일치'], 1)
 
 
+    def test_blank_site_rows_are_reported(self):
+        seoul = hometax_file(SEOUL, '서울지점', [(100, 10, '2026-11-01', C1)])
+        erp = erp_file([
+            (100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(세금계산서)'),
+            (200, 20, '2026/11/02', C2, None, None, '과세(세금계산서)'),
+        ])
+        out = ns['process_by_site']([seoul], erp, is_sales=True)
+        self.assertTrue(any("비어 있는 자료 1건" in t and '4행' in t for lvl, t in out['notices'] if lvl == 'warning'))
+
+
 class FlexibleFormatTests(unittest.TestCase):
+    def test_repeated_heading_with_alias_is_removed(self):
+        lines = [['전표일자', '공급가액', '세액', '사업자번호']] * 2 + [['2026/11/01', 100, 10, C1]]
+        buf = io.BytesIO(); pd.DataFrame(lines).to_excel(buf, index=False, header=False); buf.seek(0)
+        df = ns['read_erp'](buf)
+        self.assertEqual(len(df), 1)
+        self.assertEqual(df['공급가액'].tolist(), [100.0])
+
     def test_header_row_moved_down(self):
         ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)], top_blank=3)
         erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(세금계산서)')], extra_header=False)

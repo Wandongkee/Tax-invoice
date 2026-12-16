@@ -130,7 +130,8 @@ def read_invoice_table(file, required, file_label, scan=30):
 
     # 제목 줄이 한 번 더 반복된 줄, 완전히 빈 줄은 뺀다.
     first = next(iter(required))
-    df = df.loc[df[first].map(lambda v: norm_header(v) if pd.notna(v) else '') != first]
+    heading_names = {norm_header(a) for a in required[first]} | {first}
+    df = df.loc[~df[first].map(lambda v: norm_header(v) if pd.notna(v) else '').isin(heading_names)]
     df = df.dropna(how='all')
     return df, raw, best_row
 
@@ -276,6 +277,13 @@ def process_by_site(hometax_files, erp_file, is_sales=True):
         sites.append(result)
 
     if has_site_col and used:
+        no_site = df_erp_all.loc[erp_site_biz.eq('')]
+        if len(no_site):
+            rows = ', '.join(str(i) for i in no_site.index[:10])
+            more = ' 등' if len(no_site) > 10 else ''
+            notices.append(('warning',
+                f"⚠️ 전산 파일에 '사업장등록번호'가 비어 있는 자료 {len(no_site)}건은 어느 사업장인지 몰라 비교하지 않았어요 "
+                f"(엑셀 {rows}행{more})."))
         leftover = df_erp_all.loc[~erp_site_biz.isin(set(used)) & erp_site_biz.ne('')]
         if len(leftover):
             by_site = (leftover['사업장'] if '사업장' in leftover.columns
