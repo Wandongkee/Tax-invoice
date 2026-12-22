@@ -331,7 +331,9 @@ def process_by_site(hometax_files, erp_file, is_sales=True):
             notices.append(('warning',
                 f"⚠️ 전산 파일에는 있지만 홈택스 파일을 올리지 않은 사업장이 있어 비교하지 않았어요: {detail}"))
 
-    return {'sites': sites, 'notices': notices, 'excluded_types': excluded_types}
+    cross_site = link_cross_site(sites) if len(sites) > 1 else []
+    return {'sites': sites, 'notices': notices, 'excluded_types': excluded_types,
+            'cross_site': cross_site}
 
 
 def compare_invoices(df_ht, df_erp, is_sales=True):
@@ -625,6 +627,8 @@ def compare_invoices(df_ht, df_erp, is_sales=True):
     # 비교 제외 자료도 다운로드 결과에 보존한다.
     df_excluded = df_erp.loc[df_erp['비교_사업자번호'].eq('')].copy()
     df_excluded.insert(0, '분류결과', '비교제외(사업자번호 없음)')
+    df_paper.insert(1, '원본엑셀행', [int(i) for i in df_paper.index])
+    df_excluded.insert(1, '원본엑셀행', [int(i) for i in df_excluded.index])
     df_paper = pd.concat([df_paper, df_excluded], ignore_index=True)
 
     cols_to_drop = ['비교_사업자번호', '비교_공급가액', '비교_세액', '비교_작성일자', '비교_발생일자', 'Matched']
@@ -640,26 +644,93 @@ def compare_invoices(df_ht, df_erp, is_sales=True):
     df_wrong = pd.DataFrame(wrong_invoices)
     df_offsets = pd.DataFrame(ht_offsets + erp_offsets)
     df_offsets.drop(columns=cols_to_drop, inplace=True, errors='ignore')
-    combined_result = to_excel_workbook({
+    sheets = {
         '1_홈택스_대조결과': df_ht,
         '2_종이세금계산서_의심': df_paper,
         '3_틀린세금계산서_상세': df_wrong,
         '4_상쇄처리_내역': df_offsets,
         '5_확인필요_후보': pd.DataFrame(review_rows),
-        '6_대조결과_요약': pd.DataFrame(list(counts.items()), columns=['구분', '건수']),
+        '6_대조결과_요약': None,
         '7_정상_월기준_내역': pd.DataFrame(month_matches)
-    })
+    }
 
     results = {
-        'combined_result': combined_result,
+        'sheets': sheets,
+        'ht_biz_col': ht_biz_col,
+        'ht_name_col': ht_name_col,
         'prefix': prefix,
         'wrong_count': len(wrong_invoices),
         'offset_pair_count': ht_offset_count + erp_offset_count,
         'offset_view': build_offset_view(ht_offsets + erp_offsets, ht_name_col),
         'counts': counts
     }
-
+    rebuild_workbook(results)
     return results
+
+
+def rebuild_workbook(result):
+    """표(sheets)와 건수(counts)로 결과 엑셀을 다시 만든다."""
+    sheets = dict(result['sheets'])
+    sheets['6_대조결과_요약'] = pd.DataFrame(list(result['counts'].items()), columns=['구분', '건수'])
+    if result.get('cross_site_rows'):
+        sheets['8_다른사업장_입력'] = pd.DataFrame(result['cross_site_rows'])
+    result['combined_result'] = to_excel_workbook(sheets)
+
+
+def link_cross_site(sites):
+    """A 사업장 홈택스 '누락' ↔ B 사업장 전산 '종이 의심/대응 자료 없음' 이
+    같은 거래처·공급가액·세액·연월이면 '다른 사업장으로 입력됨'으로 묶는다."""
+    def month(value):
+        date = safe_date(value)
+        return date[:7] if date else ''
+
+    erp_targets = ('📄', '🔎 확인 필요(홈택스 대응 자료 없음)')
+    pairs = []
+    for a_i, a in enumerate(sites):
+        ht = a['sheets']['1_홈택스_대조결과']
+        missing = ht.index[ht['전산대조결과'].astype(str).str.contains('누락', regex=False)]
+        for ht_idx in missing:
+            row = ht.loc[ht_idx]
+            key = (clean_biz_no(row[a['ht_biz_col']]), float(row['공급가액']), float(row['세액']), month(row['작성일자']))
+            for b_i, b in enumerate(sites):
+                if b_i == a_i:
+                    continue
+                paper = b['sheets']['2_종이세금계산서_의심']
+                status = paper['분류결과'].astype(str)
+                cand = paper.index[status.str.startswith(erp_targets)]
+                hit = next((j for j in cand
+                            if (clean_biz_no(paper.at[j, '사업자등록번호']), float(paper.at[j, '공급가액']),
+                                float(paper.at[j, '세액']), month(paper.at[j, '발생일자'])) == key), None)
+                if hit is None:
+                    continue
+                erp_row = int(paper.at[hit, '원본엑셀행'])
+                old_status = status[hit]
+                ht.at[ht_idx, '전산대조결과'] = f"🏢 다른 사업장으로 입력됨({b['site_label']} 전산 {erp_row}행)"
+                paper.at[hit, '분류결과'] = f"🏢 다른 사업장으로 입력됨({a['site_label']} 홈택스 {int(ht_idx)}행)"
+                a['counts']['전산 누락'] -= 1
+                a['counts']['다른 사업장 입력(홈택스)'] = a['counts'].get('다른 사업장 입력(홈택스)', 0) + 1
+                b['counts']['종이계산서 의심' if old_status.startswith('📄') else '전산 확인 필요'] -= 1
+                b['counts']['다른 사업장 입력(전산)'] = b['counts'].get('다른 사업장 입력(전산)', 0) + 1
+                line = {
+                    '홈택스 사업장': a['site_label'],
+                    '전산에 입력된 사업장': b['site_label'],
+                    '거래처': row.get(a['ht_name_col'], ''),
+                    '사업자번호': row[a['ht_biz_col']],
+                    '홈택스 작성일자': row['작성일자'],
+                    '전산 발생일자': paper.at[hit, '발생일자'],
+                    '공급가액': row['공급가액'],
+                    '세액': row['세액'],
+                    '홈택스 원본 엑셀 행': int(ht_idx),
+                    '전산 원본 엑셀 행': erp_row,
+                }
+                pairs.append(line)
+                a.setdefault('cross_site_rows', []).append(line)
+                if b is not a:
+                    b.setdefault('cross_site_rows', []).append(line)
+                break
+    for site in sites:
+        rebuild_workbook(site)
+    return pairs
 
 
 def sync_uploaded_files(state, session_key, hometax_file, erp_file):
@@ -703,6 +774,7 @@ def render_result(res, key_suffix):
         ('발행 후 취소(상쇄)', counts['홈택스 상쇄(행)']),
         ('전산 누락', counts['전산 누락']),
         ('월·금액 확인', counts['월·금액 확인']),
+        ('다른 사업장 입력', counts.get('다른 사업장 입력(홈택스)', 0)),
         ('확인 필요', counts['홈택스 확인 필요']),
         ('비교 제외', counts['홈택스 비교 제외']),
     ]
@@ -724,8 +796,9 @@ def render_result(res, key_suffix):
 
     attention_labels = ['전산 누락', '월·금액 확인', '홈택스 확인 필요',
                         '전산 확인 필요', '전산 중복 의심', '종이계산서 의심',
-                        '홈택스 비교 제외', '전산 비교 제외']
-    if any(counts[label] for label in attention_labels):
+                        '홈택스 비교 제외', '전산 비교 제외',
+                        '다른 사업장 입력(홈택스)', '다른 사업장 입력(전산)']
+    if any(counts.get(label, 0) for label in attention_labels):
         st.warning("확인이 필요한 자료가 있습니다. 결과 엑셀의 분류와 후보 내역을 확인해주세요.")
     elif counts['홈택스 원본(행)'] == 0 and counts['전산 원본(행)'] == 0:
         st.info("비교할 자료가 없습니다.")
@@ -756,6 +829,15 @@ def render_bundle(bundle, uploader_suffix):
     if excluded:
         detail = ', '.join(f"{k} {v}건" for k, v in excluded.items())
         st.info(f"세금계산서가 아닌 세무구분은 비교에서 뺐어요: {detail}")
+    cross = bundle.get('cross_site') or []
+    if cross:
+        st.warning(
+            f"🏢 **다른 사업장으로 입력된 것으로 보이는 건 {len(cross)}건** — 홈택스는 한 사업장인데 전산은 "
+            "다른 사업장으로 입력됐어요. 같은 거래처·공급가액·세액·월로 짝을 찾았어요. 전산 사업장을 확인해 주세요."
+        )
+        money = st.column_config.NumberColumn(format='localized')
+        st.dataframe(pd.DataFrame(cross), hide_index=True, width='stretch',
+                     column_config={'공급가액': money, '세액': money})
     sites = bundle['sites']
     if len(sites) == 1:
         if sites[0].get('site_label'):
