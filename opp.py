@@ -180,7 +180,7 @@ def check_erp_direction(df_erp, is_sales, file_label="전산 파일"):
     if '세무구분' not in df_erp.columns:
         return
     kinds = df_erp['세무구분'].map(lambda v: norm_header(v) if pd.notna(v) else '')
-    kinds = kinds[kinds.str.contains('계산서', regex=False)]
+    kinds = kinds[kinds.str.contains('세금계산서', regex=False)]
     want, other = ('매출', '매입') if is_sales else ('매입', '매출')
     if kinds.str.contains(other, regex=False).any() and not kinds.str.contains(want, regex=False).any():
         raise ValueError(

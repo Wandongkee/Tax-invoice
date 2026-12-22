@@ -132,6 +132,13 @@ class WrongSlotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '전산 파일.*매입\\*\\* 자료인데'):
             ns['process_by_site']([ht], erp, is_sales=True)
 
+    def test_excluded_plain_invoice_does_not_decide_direction(self):
+        ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)])
+        erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(세금계산서)'),
+                        (50, 0, '2026/11/01', C1, SEOUL, '서울', '면세(매입계산서)')])
+        out = ns['process_by_site']([ht], erp, is_sales=True)
+        self.assertEqual(out['sites'][0]['counts']['정상 일치'], 1)
+
     def test_matching_slot_passes(self):
         ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)])
         erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(매출세금계산서)')])
