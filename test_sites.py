@@ -6,7 +6,7 @@ from test_offsets import ns
 HT_COLS = ['작성일자', '승인번호', '공급자사업자등록번호', '상호', '공급받는자사업자등록번호', '상호', '공급가액', '세액']
 
 
-def hometax_file(own_biz, own_name, rows, top_blank=0, name='ht.xlsx'):
+def hometax_file(own_biz, own_name, rows, top_blank=0, name='ht.xlsx', title='매출 전자(수정) 세금계산서 목록조회'):
     """홈택스 양식 흉내: 맨 위 사업자 정보, 몇 줄 뒤 제목 줄."""
     lines = [[None] * 8 for _ in range(top_blank)]
     lines += [
@@ -14,7 +14,7 @@ def hometax_file(own_biz, own_name, rows, top_blank=0, name='ht.xlsx'):
         [None] * 8,
         ['총 합계금액', '1,000', None, None, None, None, None, None],
         [None] * 8,
-        ['매출 전자(수정) 세금계산서 목록조회', None, None, None, None, None, None, None],
+        [title, None, None, None, None, None, None, None],
         HT_COLS,
     ]
     for amount, tax, date, biz in rows:
@@ -110,6 +110,33 @@ class SiteSplitTests(unittest.TestCase):
         ])
         out = ns['process_by_site']([seoul], erp, is_sales=True)
         self.assertTrue(any("비어 있는 자료 1건" in t and '4행' in t for lvl, t in out['notices'] if lvl == 'warning'))
+
+
+class WrongSlotTests(unittest.TestCase):
+    def test_purchase_hometax_in_sales_slot(self):
+        ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)], title='매입 전자(수정) 세금계산서 목록조회', name='매입.xls')
+        erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(세금계산서)')])
+        with self.assertRaisesRegex(ValueError, '매입\\*\\* 목록인데 \\*\\*매출\\*\\* 칸'):
+            ns['process_by_site']([ht], erp, is_sales=True)
+
+    def test_sales_hometax_in_purchase_slot(self):
+        ht = hometax_file(SEOUL, '서울', [], name='매출.xls')
+        erp = erp_file([])
+        with self.assertRaisesRegex(ValueError, '매출\\*\\* 목록인데'):
+            ns['process_by_site']([ht], erp, is_sales=False)
+
+    def test_purchase_erp_in_sales_slot(self):
+        ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)])
+        erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(매입세금계산서)'),
+                        (100, 10, '2026/11/01', C1, SEOUL, '서울', '불공(세금계산서)')])
+        with self.assertRaisesRegex(ValueError, '전산 파일.*매입\\*\\* 자료인데'):
+            ns['process_by_site']([ht], erp, is_sales=True)
+
+    def test_matching_slot_passes(self):
+        ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)])
+        erp = erp_file([(100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(매출세금계산서)')])
+        out = ns['process_by_site']([ht], erp, is_sales=True)
+        self.assertEqual(out['sites'][0]['counts']['정상 일치'], 1)
 
 
 class FlexibleFormatTests(unittest.TestCase):

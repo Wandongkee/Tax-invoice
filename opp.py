@@ -160,6 +160,35 @@ def find_label_value(raw, label, upto_row):
     return None
 
 
+def find_hometax_direction(raw, upto_row):
+    """제목('매입 전자(수정) 세금계산서 목록조회' 등)에서 매출/매입을 읽는다. 모르면 None."""
+    for i in range(min(upto_row, len(raw))):
+        for cell in raw.iloc[i].tolist():
+            if pd.isna(cell):
+                continue
+            text = norm_header(cell)
+            if '세금계산서' in text and '목록' in text:
+                if text.startswith('매출'):
+                    return '매출'
+                if text.startswith('매입'):
+                    return '매입'
+    return None
+
+
+def check_erp_direction(df_erp, is_sales, file_label="전산 파일"):
+    """세무구분에 '매출'/'매입'이 적혀 있으면 칸을 잘못 넣었는지 확인한다."""
+    if '세무구분' not in df_erp.columns:
+        return
+    kinds = df_erp['세무구분'].map(lambda v: norm_header(v) if pd.notna(v) else '')
+    kinds = kinds[kinds.str.contains('계산서', regex=False)]
+    want, other = ('매출', '매입') if is_sales else ('매입', '매출')
+    if kinds.str.contains(other, regex=False).any() and not kinds.str.contains(want, regex=False).any():
+        raise ValueError(
+            f"{file_label}의 세무구분이 모두 **{other}** 자료인데 **{want}** 칸에 올렸어요. "
+            f"{other} 칸에 다시 올려 주세요."
+        )
+
+
 def read_hometax(file, is_sales, file_label=None):
     name = getattr(file, 'name', '')
     file_label = file_label or (f"홈택스 파일({name})" if name else "홈택스 파일")
@@ -171,6 +200,13 @@ def read_hometax(file, is_sales, file_label=None):
         biz_col: [biz_col],
     }
     df, raw, header_row = read_invoice_table(file, required, file_label)
+    direction = find_hometax_direction(raw, header_row)
+    want, other = ('매출', '매입') if is_sales else ('매입', '매출')
+    if direction == other:
+        raise ValueError(
+            f"{file_label}은(는) 홈택스 **{other}** 목록인데 **{want}** 칸에 올렸어요. "
+            f"{other} 칸에 다시 올려 주세요."
+        )
     df = drop_summary_rows(df, '작성일자', biz_col).copy()
     df['공급가액'] = parse_amounts(df, '공급가액', file_label)
     df['세액'] = parse_amounts(df, '세액', file_label)
@@ -224,7 +260,9 @@ def to_excel_workbook(sheets):
 def process_tax_invoices(hometax_file, erp_file, is_sales=True):
     """홈택스 1개 + 전산 1개를 그대로 비교한다 (사업장 분리 없음)."""
     df_ht, _ = read_hometax(hometax_file, is_sales)
-    df_erp, excluded_types = filter_tax_types(read_erp(erp_file))
+    df_erp = read_erp(erp_file)
+    check_erp_direction(df_erp, is_sales)
+    df_erp, excluded_types = filter_tax_types(df_erp)
     result = compare_invoices(df_ht, df_erp, is_sales)
     result['excluded_types'] = excluded_types
     return result
@@ -236,6 +274,7 @@ def process_by_site(hometax_files, erp_file, is_sales=True):
     if not isinstance(hometax_files, (list, tuple)):
         hometax_files = [hometax_files]
     df_erp_all = read_erp(erp_file)
+    check_erp_direction(df_erp_all, is_sales)
     df_erp_all, excluded_types = filter_tax_types(df_erp_all)
     has_site_col = '사업장등록번호' in df_erp_all.columns
     erp_site_biz = (df_erp_all['사업장등록번호'].apply(clean_biz_no)
