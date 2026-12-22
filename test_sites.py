@@ -112,6 +112,43 @@ class SiteSplitTests(unittest.TestCase):
         self.assertTrue(any("비어 있는 자료 1건" in t and '4행' in t for lvl, t in out['notices'] if lvl == 'warning'))
 
 
+class CrossSiteTests(unittest.TestCase):
+    def test_entered_under_other_site(self):
+        seoul = hometax_file(SEOUL, '서울지점', [(100, 10, '2026-11-01', C1), (700, 70, '2026-11-05', C2)], name='서울.xls')
+        yeoju = hometax_file(YEOJU, '여주지점', [(200, 20, '2026-11-02', C2)], name='여주.xls')
+        erp = erp_file([
+            (100, 10, '2026/11/01', C1, SEOUL, '서울', '과세(매출세금계산서)'),
+            (200, 20, '2026/11/02', C2, YEOJU, '여주', '과세(매출세금계산서)'),
+            (700, 70, '2026/11/30', C2, YEOJU, '여주', '과세(매출세금계산서)'),  # 서울 건이 여주로 입력됨
+            (900, 90, '2026/11/30', C1, YEOJU, '여주', '과세(매출세금계산서)'),  # 진짜 종이 의심
+        ])
+        out = ns['process_by_site']([seoul, yeoju], erp, is_sales=True)
+        s, y = out['sites']
+        self.assertEqual(len(out['cross_site']), 1)
+        pair = out['cross_site'][0]
+        self.assertEqual((pair['홈택스 사업장'], pair['전산에 입력된 사업장']), ('서울', '여주'))
+        self.assertEqual((pair['홈택스 원본 엑셀 행'], pair['전산 원본 엑셀 행']), (8, 5))
+        self.assertEqual(s['counts']['전산 누락'], 0)
+        self.assertEqual(s['counts']['다른 사업장 입력(홈택스)'], 1)
+        self.assertEqual(y['counts']['종이계산서 의심'], 1)
+        self.assertEqual(y['counts']['다른 사업장 입력(전산)'], 1)
+        sheets = pd.read_excel(io.BytesIO(s['combined_result']), sheet_name=None)
+        self.assertIn('8_다른사업장_입력', sheets)
+        self.assertTrue(sheets['1_홈택스_대조결과']['전산대조결과'].str.contains('다른 사업장으로 입력됨\\(여주 전산 5행\\)').any())
+        ysheets = pd.read_excel(io.BytesIO(y['combined_result']), sheet_name=None)
+        status = ysheets['2_종이세금계산서_의심']['분류결과']
+        self.assertTrue(status.str.contains('서울 홈택스 8행', regex=False).any())
+        self.assertEqual(int(status.str.startswith('📄').sum()), 1)
+
+    def test_different_month_is_not_linked(self):
+        seoul = hometax_file(SEOUL, '서울', [(700, 70, '2026-11-05', C2)], name='서울.xls')
+        yeoju = hometax_file(YEOJU, '여주', [], name='여주.xls')
+        erp = erp_file([(700, 70, '2026/12/01', C2, YEOJU, '여주', '과세(매출세금계산서)'),
+                        (1, 0, '2026/12/01', C2, SEOUL, '서울', '과세(매출세금계산서)')])
+        out = ns['process_by_site']([seoul, yeoju], erp, is_sales=True)
+        self.assertEqual(out['cross_site'], [])
+
+
 class WrongSlotTests(unittest.TestCase):
     def test_purchase_hometax_in_sales_slot(self):
         ht = hometax_file(SEOUL, '서울', [(100, 10, '2026-11-01', C1)], title='매입 전자(수정) 세금계산서 목록조회', name='매입.xls')
